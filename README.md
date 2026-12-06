@@ -34,6 +34,7 @@
 |------------------|------------------|-------------------------------------------------------------|
 | `crates/dl-serve`     | `dl-serve`     | Main app. Runs loops, steps and agents. Listens on a named pipe. |
 | `crates/dl` | `dl` | Client. Sends JSON commands to the main app over the named pipe. |
+| `crates/dl-ui` | `dl-ui` | Desktop UI (iced). Lists tasks and starts, approves, rejects, aborts or creates them through the same pipe. |
 
 ## Workflow
 

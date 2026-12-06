@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/dl-serve", "crates/dl"]
+members = ["crates/dl-serve", "crates/dl", "crates/dl-ui"]
 
 [workspace.package]
 authors = ["Pawel Chomicki <pawel.chomicki@gmail.com>"]
