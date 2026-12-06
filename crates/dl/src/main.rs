@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -57,6 +58,15 @@ enum Cmd {
         /// Turn color on even when stdout is not a terminal
         #[arg(short, long)]
         color: bool,
+        /// Show full description without truncation
+        #[arg(short, long)]
+        full: bool,
+        /// Max table width in columns (0 for unlimited)
+        #[arg(long, value_name = "N")]
+        width: Option<usize>,
+        /// Show only the last N tasks (0 for all). Ignored with ID
+        #[arg(short = 'n', long = "limit", value_name = "N", default_value_t = 0)]
+        limit: usize,
     },
     /// Alias for list
     Ls {
@@ -64,6 +74,15 @@ enum Cmd {
         /// Turn color on even when stdout is not a terminal
         #[arg(short, long)]
         color: bool,
+        /// Show full description without truncation
+        #[arg(short, long)]
+        full: bool,
+        /// Max table width in columns (0 for unlimited)
+        #[arg(long, value_name = "N")]
+        width: Option<usize>,
+        /// Show only the last N tasks (0 for all). Ignored with ID
+        #[arg(short = 'n', long = "limit", value_name = "N", default_value_t = 0)]
+        limit: usize,
     },
     /// Print the output file of a step
     Cat {
@@ -121,10 +140,11 @@ fn run(cmd: Cmd) -> Result<(), String> {
         Cmd::Abort { id } => {
             send(json!({ "cmd": "abort", "id": id }))?;
         }
-        Cmd::List { id, color } | Cmd::Ls { id, color } => {
+        Cmd::List { id, color, full, width, limit } | Cmd::Ls { id, color, full, width, limit } => {
+            let limit = effective_limit(id.as_deref(), limit);
             let tasks = send(json!({ "cmd": "list", "id": id.unwrap_or_default() }))?;
             if let Some(arr) = tasks.as_array() {
-                print_tasks(arr, color);
+                print_tasks(last_tasks(arr, limit), color, full, width);
             }
         }
         Cmd::Logs { id, follow } => logs(&id, follow)?,
@@ -145,12 +165,73 @@ fn write_output(path: &str, out: &mut impl Write) -> Result<(), String> {
     out.write_all(&bytes).map_err(|e| e.to_string())
 }
 
-fn print_tasks(tasks: &[Value], force_color: bool) {
+fn print_tasks(tasks: &[Value], force_color: bool, full: bool, width: Option<usize>) {
     let is_tty = unsafe { libc::isatty(1) } == 1;
     let color = use_color(force_color, is_tty, env::var_os("NO_COLOR").is_some());
-    for line in format_tasks(tasks, color) {
+    let columns = env::var("COLUMNS").ok();
+    let max_width = resolve_width(
+        width,
+        is_tty,
+        columns.as_deref(),
+        || terminal_width(libc::STDOUT_FILENO),
+        tty_width,
+    );
+    for line in format_tasks(tasks, color, full, max_width) {
         println!("{line}");
     }
+}
+
+/// Resolves target table width. `--width 0` means unlimited. A TTY stdout uses its own size.
+/// Otherwise use positive `COLUMNS`, then the controlling terminal. `None` means no truncation.
+fn resolve_width(
+    width: Option<usize>,
+    is_tty: bool,
+    columns: Option<&str>,
+    stdout_width: impl FnOnce() -> Option<usize>,
+    tty_width: impl FnOnce() -> Option<usize>,
+) -> Option<usize> {
+    match width {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None if is_tty => stdout_width(),
+        None => columns
+            .and_then(|c| c.parse::<usize>().ok())
+            .filter(|&w| w > 0)
+            .or_else(tty_width),
+    }
+}
+
+/// Width of the terminal open on `fd`, if any.
+fn terminal_width(fd: libc::c_int) -> Option<usize> {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
+    if rc == 0 && ws.ws_col > 0 { Some(ws.ws_col as usize) } else { None }
+}
+
+/// Width of the controlling terminal. `None` when there is none, as in cron or CI.
+fn tty_width() -> Option<usize> {
+    let tty = fs::File::open("/dev/tty").ok()?;
+    terminal_width(tty.as_raw_fd())
+}
+
+/// A task `<ID>` ignores the limit. Otherwise the limit applies.
+fn effective_limit(id: Option<&str>, limit: usize) -> usize {
+    if id.is_some() { 0 } else { limit }
+}
+
+/// The last `n` tasks. `0` keeps all tasks.
+fn last_tasks(tasks: &[Value], n: usize) -> &[Value] {
+    if n == 0 { tasks } else { &tasks[tasks.len().saturating_sub(n)..] }
+}
+
+/// Truncates `text` to `max_chars` Unicode scalar values, appending `...` when cut.
+fn truncate_desc(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
 }
 
 /// `--color` forces color on. Otherwise color is on only for a terminal and when `NO_COLOR` is unset.
@@ -201,7 +282,7 @@ fn format_run_time(secs: i64) -> String {
     }
 }
 
-fn format_tasks(tasks: &[Value], color: bool) -> Vec<String> {
+fn format_tasks(tasks: &[Value], color: bool, full: bool, max_width: Option<usize>) -> Vec<String> {
     if tasks.is_empty() {
         return Vec::new();
     }
@@ -237,14 +318,24 @@ fn format_tasks(tasks: &[Value], color: bool) -> Vec<String> {
     };
 
     let col_count = COLS.len();
+    let desc_idx = col_count - 1;
     let mut widths = vec![0usize; col_count];
     for i in 0..col_count {
-        widths[i] = COLS[i].1.len();
+        widths[i] = COLS[i].1.chars().count();
     }
     for t in tasks {
         for (i, width) in widths.iter_mut().enumerate() {
-            *width = (*width).max(cell(t, i).len());
+            *width = (*width).max(cell(t, i).chars().count());
         }
+    }
+
+    let desc_cap = max_width.filter(|&w| w > 0 && !full).map(|max_w| {
+        let sep_width = (col_count - 1) * 2;
+        let prefix_width: usize = widths[..desc_idx].iter().sum::<usize>() + sep_width;
+        max_w.saturating_sub(prefix_width).max(4)
+    });
+    if let Some(avail) = desc_cap {
+        widths[desc_idx] = widths[desc_idx].min(avail);
     }
 
     let mut lines = Vec::new();
@@ -257,7 +348,10 @@ fn format_tasks(tasks: &[Value], color: bool) -> Vec<String> {
         parts.clear();
         let status = t["status"].as_str().unwrap_or("");
         for (i, width) in widths.iter().enumerate() {
-            let text = cell(t, i);
+            let text = match desc_cap {
+                Some(avail) if i == desc_idx => truncate_desc(&cell(t, i), avail),
+                _ => cell(t, i),
+            };
             let padded = format!("{:<width$}", text, width = *width);
             let code = if COLS[i].0 == "status" { status_color(status) } else { None };
             // Color wraps the padded cell, so the escape bytes do not change the width.
@@ -460,7 +554,7 @@ mod tests {
                 "cost": 0.1234, "short_description": "Second task"
             }),
         ];
-        let lines = format_tasks(&tasks, false);
+        let lines = format_tasks(&tasks, false, false, None);
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0], "id  status   path  issue   loop           step         cost     time   desc       ");
         let header = &lines[0];
@@ -497,7 +591,7 @@ mod tests {
                 "message": "needs attention"
             }),
         ];
-        let lines = format_tasks(&tasks, false);
+        let lines = format_tasks(&tasks, false, false, None);
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0], "id  status  path  issue  loop  step  cost  time   desc ");
         assert_eq!(lines[2], "    ! needs attention");
@@ -519,7 +613,7 @@ mod tests {
             "loop_name": "definition", "step": "research", "iteration": 1,
             "cost": 0.0, "run_secs": 0, "short_description": "First"
         })];
-        let lines = format_tasks(&tasks, false);
+        let lines = format_tasks(&tasks, false, false, None);
         let col = lines[0].find("time").unwrap();
         assert_eq!(&lines[1][col..col + 5], "00:00");
     }
@@ -533,9 +627,9 @@ mod tests {
                 "cost": 0.5, "short_description": "First"
             })
         };
-        let done = format_tasks(&[task("done")], false);
+        let done = format_tasks(&[task("done")], false, false, None);
         assert!(done[1].contains("execution (1)") && !done[1].contains("qa-review"));
-        let running = format_tasks(&[task("running")], false);
+        let running = format_tasks(&[task("running")], false, false, None);
         assert!(running[1].contains("qa-review") && running[1].contains("$0.5000"));
     }
 
@@ -549,8 +643,8 @@ mod tests {
             })
         };
         let tasks = [task("running"), task("new")];
-        let plain = format_tasks(&tasks, false);
-        let colored = format_tasks(&tasks, true);
+        let plain = format_tasks(&tasks, false, false, None);
+        let colored = format_tasks(&tasks, true, false, None);
         // Removing the color codes gives the plain output, so widths match.
         let strip = |s: &String| s.replace("\x1b[32m", "").replace("\x1b[0m", "");
         assert_eq!(colored.iter().map(strip).collect::<Vec<_>>(), plain);
@@ -583,14 +677,14 @@ mod tests {
             task("stopped", "iteration limit 3 reached"),
             task("stopped", "time limit reached in execution loop"),
         ];
-        let plain = format_tasks(&tasks, false);
+        let plain = format_tasks(&tasks, false, false, None);
         assert!(plain[1].contains("waiting_review [!]"));
         assert!(plain[2].contains("execution (4) [!]"));
         // Message lines hide for the two marked cases only.
         assert_eq!(plain.len(), 5);
         assert_eq!(plain[4], "    ! time limit reached in execution loop");
         // Red [!] in both cells. Status text keeps its status color.
-        let colored = format_tasks(&tasks, true);
+        let colored = format_tasks(&tasks, true, false, None);
         assert!(colored[1].contains("\x1b[33mwaiting_review\x1b[0m \x1b[31m[!]\x1b[0m"));
         assert!(colored[2].contains("execution (4) \x1b[31m[!]\x1b[0m"));
         let strip = |s: &String| s.replace("\x1b[33m", "").replace("\x1b[35m", "").replace("\x1b[31m", "").replace("\x1b[0m", "");
@@ -647,5 +741,136 @@ mod tests {
         assert!(!use_color(false, true, true));
         assert!(!use_color(false, false, true));
         assert!(use_color(false, true, false));
+    }
+
+    #[test]
+    fn ls_and_list_parse_full_flag() {
+        assert!(matches!(Cli::parse_from(["dl", "ls", "--full"]).cmd, Cmd::Ls { full: true, .. }));
+        assert!(matches!(Cli::parse_from(["dl", "ls"]).cmd, Cmd::Ls { full: false, .. }));
+        assert!(matches!(Cli::parse_from(["dl", "list", "--full"]).cmd, Cmd::List { full: true, .. }));
+    }
+
+    #[test]
+    fn ls_and_list_parse_width_flag() {
+        assert!(matches!(Cli::parse_from(["dl", "list"]).cmd, Cmd::List { width: None, .. }));
+        assert!(matches!(Cli::parse_from(["dl", "list", "--width", "80"]).cmd, Cmd::List { width: Some(80), .. }));
+        assert!(matches!(Cli::parse_from(["dl", "list", "--width", "0"]).cmd, Cmd::List { width: Some(0), .. }));
+        assert!(matches!(Cli::parse_from(["dl", "ls", "--width", "100"]).cmd, Cmd::Ls { width: Some(100), .. }));
+        assert!(Cli::try_parse_from(["dl", "list", "--width", "-1"]).is_err());
+        assert!(Cli::try_parse_from(["dl", "ls", "--width", "abc"]).is_err());
+    }
+
+    #[test]
+    fn resolve_width_orders_sources() {
+        // TTY stdout ignores COLUMNS.
+        assert_eq!(resolve_width(None, true, Some("80"), || Some(120), || Some(100)), Some(120));
+        // Non-TTY: COLUMNS first, then /dev/tty.
+        assert_eq!(resolve_width(None, false, Some("120"), || None, || Some(100)), Some(120));
+        assert_eq!(resolve_width(None, false, Some("abc"), || None, || Some(100)), Some(100));
+        assert_eq!(resolve_width(None, false, Some("0"), || None, || Some(100)), Some(100));
+        assert_eq!(resolve_width(None, false, None, || None, || Some(100)), Some(100));
+        // No width source: no truncation.
+        assert_eq!(resolve_width(None, false, None, || None, || None), None);
+        assert_eq!(resolve_width(Some(0), true, Some("120"), || Some(120), || None), None);
+        assert_eq!(resolve_width(Some(80), false, Some("120"), || None, || None), Some(80));
+    }
+
+    #[test]
+    fn ls_and_list_parse_limit_flag() {
+        assert!(matches!(Cli::parse_from(["dl", "list", "-n", "3"]).cmd, Cmd::List { limit: 3, .. }));
+        assert!(matches!(Cli::parse_from(["dl", "ls", "--limit", "3"]).cmd, Cmd::Ls { limit: 3, .. }));
+        assert!(matches!(Cli::parse_from(["dl", "list"]).cmd, Cmd::List { limit: 0, .. }));
+        assert!(matches!(Cli::parse_from(["dl", "list", "7", "-n", "2"]).cmd, Cmd::List { limit: 2, id: Some(_), .. }));
+        assert!(Cli::try_parse_from(["dl", "list", "-n", "-1"]).is_err());
+    }
+
+    #[test]
+    fn effective_limit_ignores_limit_with_id() {
+        assert_eq!(effective_limit(Some("7"), 2), 0);
+        assert_eq!(effective_limit(None, 2), 2);
+    }
+
+    #[test]
+    fn last_tasks_keeps_last_n_or_all() {
+        let tasks: Vec<Value> = (1..=10).map(|i| json!(i)).collect();
+        assert_eq!(last_tasks(&tasks, 3), &tasks[7..]);
+        assert_eq!(last_tasks(&tasks, 0).len(), 10);
+        assert_eq!(last_tasks(&tasks, 20).len(), 10);
+    }
+
+    #[test]
+    fn format_tasks_truncates_desc_to_width_with_ellipsis() {
+        let tasks = [
+            json!({
+                "id": "1", "status": "new", "path": "/a", "issue": null,
+                "loop_name": "definition", "step": "research", "iteration": 1,
+                "cost": 0.0, "short_description": "exact10chr"
+            }),
+            json!({
+                "id": "2", "status": "new", "path": "/a", "issue": null,
+                "loop_name": "definition", "step": "research", "iteration": 1,
+                "cost": 0.0, "short_description": "this description is way too long"
+            }),
+        ];
+        // Prefix width for these rows is 47 ("id  status  path  issue  loop  step  cost  time   "),
+        // so width 57 gives 10 columns for desc.
+        let prefix = format_tasks(&tasks, false, false, None)[0].find("desc").unwrap();
+        let target = prefix + 10;
+        let lines = format_tasks(&tasks, false, false, Some(target));
+        assert_eq!(lines[0].chars().count(), target);
+        assert_eq!(lines[1].chars().count(), target);
+        assert_eq!(lines[2].chars().count(), target);
+        assert!(lines[1].ends_with("exact10chr"));
+        assert!(lines[2].ends_with("this de..."));
+    }
+
+    #[test]
+    fn format_tasks_full_and_zero_width_disable_truncation() {
+        let desc = "a very long description that should not be truncated";
+        let tasks = [json!({
+            "id": "1", "status": "new", "path": "/a", "issue": null,
+            "loop_name": "definition", "step": "research", "iteration": 1,
+            "cost": 0.0, "short_description": desc
+        })];
+        let full = format_tasks(&tasks, false, true, Some(60));
+        assert!(full[1].ends_with(desc));
+        let zero = format_tasks(&tasks, false, false, Some(0));
+        assert!(zero[1].ends_with(desc));
+    }
+
+    #[test]
+    fn format_tasks_narrow_width_keeps_min_desc_width() {
+        let tasks = [json!({
+            "id": "1", "status": "new", "path": "/a", "issue": null,
+            "loop_name": "definition", "step": "research", "iteration": 1,
+            "cost": 0.0, "short_description": "abcdef"
+        })];
+        let lines = format_tasks(&tasks, false, false, Some(10));
+        assert!(lines[0].ends_with("desc"));
+        assert!(lines[1].ends_with("a..."));
+        assert_eq!(lines[0].chars().count(), lines[1].chars().count());
+    }
+
+    #[test]
+    fn format_tasks_truncates_utf8_desc_at_char_boundary() {
+        let tasks = [
+            json!({
+                "id": "1", "status": "new", "path": "/a", "issue": null,
+                "loop_name": "definition", "step": "research", "iteration": 1,
+                "cost": 0.0, "short_description": "zażółć gęślą jaźń"
+            }),
+            json!({
+                "id": "2", "status": "new", "path": "/a", "issue": null,
+                "loop_name": "definition", "step": "research", "iteration": 1,
+                "cost": 0.0, "short_description": "ok"
+            }),
+        ];
+        let prefix = format_tasks(&tasks, false, false, None)[0].find("desc").unwrap();
+        let target = prefix + 8;
+        let lines = format_tasks(&tasks, false, false, Some(target));
+        assert_eq!(lines[0].chars().count(), target);
+        assert_eq!(lines[1].chars().count(), target);
+        assert_eq!(lines[2].chars().count(), target);
+        assert!(lines[1].ends_with("zażół..."));
     }
 }
